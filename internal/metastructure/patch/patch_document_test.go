@@ -556,6 +556,7 @@ func TestCollectionSemanticsFromFieldHints(t *testing.T) {
 	expectedCollections := jsonpatch.Collections{
 		Arrays:     []jsonpatch.Path{jsonpatch.Path("$.simpleArray")},
 		EntitySets: jsonpatch.EntitySets{jsonpatch.Path("$.entitySet"): jsonpatch.Key("id")},
+		Atomics:    []jsonpatch.Path{},
 	}
 
 	assert.Equal(t, expectedCollections, collections)
@@ -1032,6 +1033,124 @@ func TestHasValue(t *testing.T) {
 	}
 }
 
+func TestRemoveProviderDefaultFields_NestedFieldInsideArray(t *testing.T) {
+	// Simulates ECS ContainerDefinitions: provider default fields (Cpu, Essential)
+	// are nested inside an array of sub-resources. The path "ContainerDefinitions.Cpu"
+	// must traverse the array and remove Cpu from each element.
+	document := []byte(`{
+		"Family": "my-task",
+		"ContainerDefinitions": [
+			{"Name": "app", "Image": "nginx", "Cpu": 0, "Essential": true},
+			{"Name": "sidecar", "Image": "envoy", "Cpu": 0, "Essential": false}
+		]
+	}`)
+
+	patch := []byte(`{
+		"Family": "my-task",
+		"ContainerDefinitions": [
+			{"Name": "app", "Image": "nginx", "Essential": true},
+			{"Name": "sidecar", "Image": "envoy", "Essential": false}
+		]
+	}`)
+
+	// Cpu has provider default and is NOT in desired state → should be removed from document
+	// Essential has provider default but IS in desired state → should NOT be removed
+	result, err := removeProviderDefaultFields(document, patch, []string{"ContainerDefinitions.Cpu", "ContainerDefinitions.Essential"})
+	require.NoError(t, err)
+
+	var resultMap map[string]any
+	err = json.Unmarshal(result, &resultMap)
+	require.NoError(t, err)
+
+	containers := resultMap["ContainerDefinitions"].([]any)
+	require.Len(t, containers, 2)
+
+	// Cpu should be removed from both containers (not in desired state)
+	container0 := containers[0].(map[string]any)
+	_, hasCpu0 := container0["Cpu"]
+	assert.False(t, hasCpu0, "Cpu should be removed from first container when not in desired state")
+
+	container1 := containers[1].(map[string]any)
+	_, hasCpu1 := container1["Cpu"]
+	assert.False(t, hasCpu1, "Cpu should be removed from second container when not in desired state")
+
+	// Essential should be kept (present in desired state)
+	_, hasEssential0 := container0["Essential"]
+	assert.True(t, hasEssential0, "Essential should be kept when present in desired state")
+	_, hasEssential1 := container1["Essential"]
+	assert.True(t, hasEssential1, "Essential should be kept when present in desired state")
+}
+
+func TestFieldExistsInMap_ArrayTraversal(t *testing.T) {
+	obj := map[string]any{
+		"ContainerDefinitions": []any{
+			map[string]any{"Name": "app", "Image": "nginx", "Cpu": float64(0)},
+			map[string]any{"Name": "sidecar", "Image": "envoy"},
+		},
+	}
+
+	// Cpu exists in at least one array element
+	assert.True(t, fieldExistsInMap(obj, []string{"ContainerDefinitions", "Cpu"}))
+	// Name exists in array elements
+	assert.True(t, fieldExistsInMap(obj, []string{"ContainerDefinitions", "Name"}))
+	// NotPresent doesn't exist in any element
+	assert.False(t, fieldExistsInMap(obj, []string{"ContainerDefinitions", "NotPresent"}))
+}
+
+func TestRemoveNestedField_ArrayTraversal(t *testing.T) {
+	obj := map[string]any{
+		"Items": []any{
+			map[string]any{"Name": "a", "Secret": "x"},
+			map[string]any{"Name": "b", "Secret": "y"},
+		},
+	}
+
+	removeNestedField(obj, []string{"Items", "Secret"})
+
+	items := obj["Items"].([]any)
+	item0 := items[0].(map[string]any)
+	item1 := items[1].(map[string]any)
+
+	assert.Equal(t, "a", item0["Name"])
+	_, hasSecret0 := item0["Secret"]
+	assert.False(t, hasSecret0, "Secret should be removed from first element")
+
+	assert.Equal(t, "b", item1["Name"])
+	_, hasSecret1 := item1["Secret"]
+	assert.False(t, hasSecret1, "Secret should be removed from second element")
+}
+
+func TestGeneratePatch_ProviderDefaultInsideArray_NoPatch(t *testing.T) {
+	// End-to-end test: provider default fields inside arrays should not generate
+	// patch operations when the user hasn't specified them.
+	document := []byte(`{
+		"Family": "my-task",
+		"ContainerDefinitions": [
+			{"Name": "app", "Image": "nginx", "Cpu": 0, "DockerLabels": {}}
+		]
+	}`)
+
+	patch := []byte(`{
+		"Family": "my-task",
+		"ContainerDefinitions": [
+			{"Name": "app", "Image": "nginx", "DockerLabels": {}}
+		]
+	}`)
+
+	schema := pkgmodel.Schema{
+		Fields: []string{"Family", "ContainerDefinitions"},
+		Hints: map[string]pkgmodel.FieldHint{
+			"ContainerDefinitions":     {CreateOnly: true},
+			"ContainerDefinitions.Cpu": {HasProviderDefault: true},
+		},
+	}
+	props := resolver.NewResolvableProperties()
+
+	patchDoc, _, err := generatePatch(document, patch, props, schema, pkgmodel.FormaApplyModeReconcile)
+	require.NoError(t, err)
+	assert.Empty(t, patchDoc, "Expected no patch when only difference is provider default Cpu inside array")
+}
+
 func TestRemoveNonSchemaFields_PreservesEmptyArraysAndMaps(t *testing.T) {
 	document := []byte(`{"Name": "test", "Tags": [], "Metadata": {}}`)
 	schemaFields := []string{"Name", "Tags", "Metadata"}
@@ -1047,4 +1166,51 @@ func TestRemoveNonSchemaFields_PreservesEmptyArraysAndMaps(t *testing.T) {
 	assert.Equal(t, "test", deserialized["Name"])
 	assert.Equal(t, []any{}, deserialized["Tags"])
 	assert.Equal(t, map[string]any{}, deserialized["Metadata"])
+}
+
+func TestGeneratePatch_AtomicField_SingleReplace(t *testing.T) {
+	// Actual state has a policy document with different Statement content
+	document := []byte(`{"PolicyDocument": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}]}, "Queue": "my-queue"}`)
+	// Desired state has updated Statement
+	patch := []byte(`{"PolicyDocument": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::my-bucket"}]}, "Queue": "my-queue"}`)
+
+	schema := pkgmodel.Schema{
+		Identifier: "Ref",
+		Fields:     []string{"PolicyDocument", "Queue"},
+		Hints: map[string]pkgmodel.FieldHint{
+			"PolicyDocument": {UpdateMethod: pkgmodel.FieldUpdateMethodAtomic},
+			"Queue":          {CreateOnly: true},
+		},
+	}
+
+	patchDoc, needsReplacement, err := generatePatch(document, patch, resolver.NewResolvableProperties(), schema, pkgmodel.FormaApplyModePatch)
+	require.NoError(t, err)
+	assert.False(t, needsReplacement)
+
+	var ops []jsonpatch.JsonPatchOperation
+	err = json.Unmarshal(patchDoc, &ops)
+	require.NoError(t, err)
+
+	// Should be a single replace on /PolicyDocument, not recursive ops on /PolicyDocument/Statement/0/Action etc.
+	assert.Len(t, ops, 1, "Expected single atomic replace operation")
+	assert.Equal(t, "replace", ops[0].Operation)
+	assert.Equal(t, "/PolicyDocument", ops[0].Path)
+}
+
+func TestGeneratePatch_AtomicField_NoDiffNoPatch(t *testing.T) {
+	doc := []byte(`{"PolicyDocument": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow"}]}, "Queue": "q"}`)
+
+	schema := pkgmodel.Schema{
+		Identifier: "Ref",
+		Fields:     []string{"PolicyDocument", "Queue"},
+		Hints: map[string]pkgmodel.FieldHint{
+			"PolicyDocument": {UpdateMethod: pkgmodel.FieldUpdateMethodAtomic},
+			"Queue":          {},
+		},
+	}
+
+	patchDoc, needsReplacement, err := generatePatch(doc, doc, resolver.NewResolvableProperties(), schema, pkgmodel.FormaApplyModePatch)
+	require.NoError(t, err)
+	assert.False(t, needsReplacement)
+	assert.Empty(t, patchDoc, "Expected no patch when atomic field is identical")
 }

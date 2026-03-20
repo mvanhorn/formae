@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,15 +35,36 @@ func filterTestCases(t *testing.T, testCases []TestCase) []TestCase {
 		patterns[i] = strings.TrimSpace(patterns[i])
 	}
 
-	// For each pattern, check if it exactly matches any ResourceType.
-	// If so, use exact matching for that pattern to avoid substring
-	// collisions (e.g. "s3-bucket" matching "s3-bucketpolicy").
-	// If no exact match exists, fall back to substring matching.
-	exactPatterns := make(map[string]bool)
+	// Separate regex patterns (/…/) from literal patterns.
+	// Regex patterns are compiled upfront; invalid regex causes immediate failure.
+	type compiledRegex struct {
+		re *regexp.Regexp
+	}
+	var regexPatterns []compiledRegex
+	var literalPatterns []string
+
 	for _, pattern := range patterns {
 		if pattern == "" {
 			continue
 		}
+		if strings.HasPrefix(pattern, "/") && strings.HasSuffix(pattern, "/") {
+			inner := pattern[1 : len(pattern)-1]
+			re, err := regexp.Compile(inner)
+			if err != nil {
+				t.Fatalf("FORMAE_TEST_FILTER: invalid regex %q: %v", pattern, err)
+			}
+			regexPatterns = append(regexPatterns, compiledRegex{re: re})
+		} else {
+			literalPatterns = append(literalPatterns, pattern)
+		}
+	}
+
+	// For each literal pattern, check if it exactly matches any ResourceType.
+	// If so, use exact matching for that pattern to avoid substring
+	// collisions (e.g. "s3-bucket" matching "s3-bucketpolicy").
+	// If no exact match exists, fall back to substring matching.
+	exactPatterns := make(map[string]bool)
+	for _, pattern := range literalPatterns {
 		for _, tc := range testCases {
 			if strings.EqualFold(tc.ResourceType, pattern) {
 				exactPatterns[strings.ToLower(pattern)] = true
@@ -53,10 +75,21 @@ func filterTestCases(t *testing.T, testCases []TestCase) []TestCase {
 
 	var filtered []TestCase
 	for _, tc := range testCases {
-		for _, pattern := range patterns {
-			if pattern == "" {
-				continue
+		// Check regex patterns first
+		matched := false
+		for _, rp := range regexPatterns {
+			if rp.re.MatchString(tc.Name) || rp.re.MatchString(tc.ResourceType) {
+				matched = true
+				break
 			}
+		}
+		if matched {
+			filtered = append(filtered, tc)
+			continue
+		}
+
+		// Check literal patterns
+		for _, pattern := range literalPatterns {
 			patternLower := strings.ToLower(pattern)
 
 			if exactPatterns[patternLower] {
@@ -141,6 +174,18 @@ func getOperationTimeout() time.Duration {
 		}
 	}
 	return 5 * time.Minute // Default timeout
+}
+
+// getDiscoveryTimeout returns the timeout duration for discovery inventory polling.
+// It reads from FORMAE_TEST_DISCOVERY_TIMEOUT environment variable (in minutes).
+// Default is 2 minutes.
+func getDiscoveryTimeout() time.Duration {
+	if val := os.Getenv("FORMAE_TEST_DISCOVERY_TIMEOUT"); val != "" {
+		if minutes, err := strconv.Atoi(val); err == nil && minutes > 0 {
+			return time.Duration(minutes) * time.Minute
+		}
+	}
+	return 2 * time.Minute // Default timeout
 }
 
 // RunCRUDTests discovers test cases from the testdata directory and runs
@@ -1354,7 +1399,8 @@ func runDiscoveryTest(t *testing.T, tc TestCase) {
 	}
 	target := forma.Targets[0]
 
-	// Register cleanup to delete all created resources (in reverse order - dependents before dependencies)
+	// Register cleanup to delete all created resources (in reverse order - dependents before dependencies).
+	// DeleteUnmanagedResource handles retries on recoverable errors internally.
 	harness.RegisterCleanup(func() {
 		t.Logf("Cleaning up %d unmanaged resource(s)...", len(createdResources))
 		for i := len(createdResources) - 1; i >= 0; i-- {
@@ -1419,7 +1465,7 @@ func runDiscoveryTest(t *testing.T, tc TestCase) {
 
 	// Step 6: Wait for resource to appear in inventory
 	t.Log("Step 6: Waiting for resource in inventory...")
-	if err := harness.WaitForResourceInInventory(resourceType, nativeID, false, 2*time.Minute); err != nil {
+	if err := harness.WaitForResourceInInventory(resourceType, nativeID, false, getDiscoveryTimeout()); err != nil {
 		t.Fatalf("resource not discovered: %v", err)
 	}
 
